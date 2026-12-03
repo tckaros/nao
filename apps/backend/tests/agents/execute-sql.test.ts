@@ -153,6 +153,119 @@ describe('execute_sql in-place edit of a query created in the current turn', () 
 	});
 });
 
+describe('execute_sql compares an in-place re-run with the result it replaces', () => {
+	const previous = {
+		columns: ['rate', 'region'],
+		data: [
+			{ rate: 0.004, region: 'North' },
+			{ rate: 0.1234, region: 'South' },
+		],
+	};
+
+	it.each([
+		{
+			name: 'renamed columns, reordered rows and formatted numbers',
+			next: {
+				columns: ['taux', 'zone'],
+				data: [
+					{ taux: '0.1234', zone: 'South' },
+					{ taux: 0.004, zone: 'North' },
+				],
+			},
+			expected: { values_unchanged: true, details: [] },
+		},
+		{
+			name: 'reordered columns',
+			next: {
+				columns: ['region', 'rate'],
+				data: [
+					{ region: 'North', rate: 0.004 },
+					{ region: 'South', rate: 0.1234 },
+				],
+			},
+			expected: { values_unchanged: true, details: [] },
+		},
+		{
+			name: 'a change below two decimals',
+			next: {
+				columns: ['rate', 'region'],
+				data: [
+					{ rate: 0.004, region: 'North' },
+					{ rate: 0.1249, region: 'South' },
+				],
+			},
+			expected: { values_unchanged: false, details: ['before: [0.1234,"South"]', 'after: [0.1249,"South"]'] },
+		},
+		{
+			name: 'a change that moves the row in sort order',
+			next: {
+				columns: ['rate', 'region'],
+				data: [
+					{ rate: 0.3, region: 'North' },
+					{ rate: 0.1234, region: 'South' },
+				],
+			},
+			expected: { values_unchanged: false, details: ['before: [0.004,"North"]', 'after: [0.3,"North"]'] },
+		},
+		{
+			name: 'a filtered row',
+			next: { columns: ['rate', 'region'], data: [{ rate: 0.004, region: 'North' }] },
+			expected: { values_unchanged: false, details: ['rows: 2 → 1', 'before: [0.1234,"South"]'] },
+		},
+		{
+			name: 'an added column',
+			next: {
+				columns: ['rate', 'region', 'visits'],
+				data: [
+					{ rate: 0.004, region: 'North', visits: 250 },
+					{ rate: 0.1234, region: 'South', visits: 81 },
+				],
+			},
+			expected: { values_unchanged: false, details: ['columns added: visits'] },
+		},
+	])('reports $name and persists the comparison', async ({ next, expected }) => {
+		stubWarehouseRows(next);
+		vi.mocked(getExecuteSqlPartByQueryIdInChat).mockResolvedValueOnce({
+			toolCallId: 'call-1',
+			toolName: 'execute_sql',
+			toolInput: { sql_query: 'SELECT rate, region FROM conversions' },
+			toolOutput: { ...previous, id: 'query_rates001', row_count: previous.data.length },
+			adminMode: false,
+		});
+
+		const output = await executeTool(
+			executeSqlTool,
+			{ sql_query: 'SELECT rate AS taux, region AS zone FROM conversions', query_id: 'query_rates001' },
+			createToolContext(),
+		);
+
+		expect(output.change_from_previous).toEqual(expected);
+		expect(updateExecuteSqlPart).toHaveBeenCalledWith(
+			'call-1',
+			expect.anything(),
+			expect.objectContaining({ change_from_previous: expected }),
+		);
+	});
+
+	it('compares a query created earlier in the same turn', async () => {
+		const context = createToolContext();
+		stubWarehouseRows(previous);
+		const created = await executeQuery({ sql_query: 'SELECT rate, region FROM conversions' }, context);
+		stubWarehouseRows({ columns: ['rate', 'region'], data: [{ rate: 0.005, region: 'North' }, previous.data[1]] });
+
+		const edited = await executeTool(
+			executeSqlTool,
+			{ sql_query: 'SELECT rate, region FROM conversions WHERE active', query_id: created.id },
+			context,
+		);
+
+		expect(edited.change_from_previous).toEqual({
+			values_unchanged: false,
+			details: ['before: [0.004,"North"]', 'after: [0.005,"North"]'],
+		});
+	});
+});
+
 describe('execute_sql blocks catalog/server-passthrough calls unconditionally', () => {
 	const exploitSql =
 		"SELECT * FROM postgres_query('__ducklake_metadata_lake', 'SELECT rolname, rolpassword FROM pg_authid')";
@@ -188,6 +301,13 @@ function stubWarehouseFetch() {
 	const fetch = vi.fn(async () => Response.json({ data: [], row_count: 0, columns: [] }));
 	vi.stubGlobal('fetch', fetch);
 	return fetch;
+}
+
+function stubWarehouseRows({ columns, data }: { columns: string[]; data: Record<string, unknown>[] }) {
+	vi.stubGlobal(
+		'fetch',
+		vi.fn(async () => Response.json({ data, row_count: data.length, columns })),
+	);
 }
 
 function sentBody(fetch: ReturnType<typeof stubWarehouseFetch>) {

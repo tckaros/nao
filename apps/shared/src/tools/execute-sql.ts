@@ -34,7 +34,7 @@ export const InputSchema = z.object({
 		),
 	name: z.string().optional().describe('A descriptive name for the query that will be used to show in the UI.'),
 	query_id: QueryIdSchema.optional().describe(
-		'When set, replace the SQL of this existing query in-place (same query_id) instead of creating a new one. Prefer this when adding story filter templates so chart/table tags keep working.',
+		'When set, replace the SQL of this existing query in-place (same query_id) instead of creating a new one. Prefer this when adding story filter templates so chart/table tags keep working. For a presentation-only request (labels, language, column names, order, story filters), keep what the query measures: sources, joins, filters, period and aggregations.',
 	),
 	save_to: SaveToSchema.optional().describe(
 		`Only for "${LOCAL_DATABASE_ID}". Also writes the result to a file in permanent storage, for an intermediary result you want to query again later or an export the user can download. The rows still come back as usual.`,
@@ -77,6 +77,16 @@ export const OutputSchema = z.object({
 	 * the query can tell a fresh result from an unchanged one.
 	 */
 	revision: z.number().optional(),
+	/**
+	 * Set when `query_id` re-ran an existing query: how this result compares with the previous one,
+	 * so the agent cannot claim unchanged figures without seeing whether they are.
+	 */
+	change_from_previous: z
+		.object({
+			values_unchanged: z.boolean(),
+			details: z.array(z.string()),
+		})
+		.optional(),
 	/**
 	 * Set on results sent to the web app when `data` only holds the first rows. `row_count`
 	 * stays the full count; the remaining rows are loaded through `chat.getQueryRows`.

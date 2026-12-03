@@ -34,6 +34,9 @@ export const ExecuteSqlOutput = ({
 			<Block>
 				<Span>Query ID: {output.id}</Span>
 				<Span>The query was successfully executed and returned no rows.</Span>
+				{output.change_from_previous && (
+					<ChangeFromPrevious queryId={output.id} change={output.change_from_previous} />
+				)}
 				{output.saved_file && <SavedFile file={output.saved_file} />}
 				{templateWarnings.length > 0 && <TemplateWarnings warnings={templateWarnings} />}
 			</Block>
@@ -50,6 +53,10 @@ export const ExecuteSqlOutput = ({
 	return (
 		<Block>
 			<Span>Query ID: {output.id}</Span>
+
+			{output.change_from_previous && (
+				<ChangeFromPrevious queryId={output.id} change={output.change_from_previous} />
+			)}
 
 			<TitledList title={`${pluralize('Column', output.columns.length)} (${output.columns.length})`}>
 				{output.columns.map((column, index) => (
@@ -85,6 +92,24 @@ export const ExecuteSqlOutput = ({
 		</Block>
 	);
 };
+
+function ChangeFromPrevious({
+	queryId,
+	change,
+}: {
+	queryId: string;
+	change: NonNullable<executeSql.Output['change_from_previous']>;
+}) {
+	if (change.values_unchanged) {
+		return <Span>Same values as the previous result of {queryId}.</Span>;
+	}
+	return (
+		<Span>
+			Values changed since the previous result of {queryId}: {change.details.join('; ')}. Tell the user, and
+			update any text quoting the previous values.
+		</Span>
+	);
+}
 
 function SavedFile({ file }: { file: NonNullable<executeSql.Output['saved_file']> }) {
 	return (

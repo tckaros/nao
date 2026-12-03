@@ -13,13 +13,14 @@ import { resolveExcludedColumnEnforcement } from '../../services/excluded-column
 import { runQueryOnLocalFiles } from '../../services/local-query.service';
 import { isWarehouseSqlEnabled, type SemanticQuery } from '../../services/semantic-layer.service';
 import { executeWarehouseSql } from '../../services/warehouse-sql.service';
-import { ToolContext } from '../../types/tools';
+import type { QueryResult, ToolContext } from '../../types/tools';
 import {
 	containsBlockedPassthroughCall,
 	detectQueryRowLimit,
 	findAmbiguousSqlSyntax,
 	isReadOnlySqlQuery,
 } from '../../utils/sql-filter';
+import { normalizeFormattedNumber } from '../../utils/test-data-comparison';
 import { createTool } from '../../utils/tools';
 import { queryAppDb } from './query-app-db';
 
@@ -28,6 +29,9 @@ type SameTurnQueryOptions = {
 	/** The SQL as written by the model, kept so same-turn story validation can read it before the part is persisted. */
 	sqlQuery: string;
 };
+
+const MAX_COMPARED_ROWS = 10_000;
+const MAX_REPORTED_ROWS = 3;
 
 type ExecuteQueryOptions = {
 	/** The metric query the semantic layer compiled this SQL from: it may reach the warehouse even when hand-written SQL may not. */
@@ -196,8 +200,10 @@ async function updateExistingQuery(
 	};
 
 	const output = await executeQuery({ ...nextInput, query_id: input.query_id }, context);
-	await updateExecuteSqlPart(existing.toolCallId, nextInput, output);
-	return output;
+	const previous = { columns: existing.toolOutput.columns, data: existing.toolOutput.data };
+	const comparedOutput = withChangeFromPrevious(output, previous, existing.toolOutput.row_count);
+	await updateExecuteSqlPart(existing.toolCallId, nextInput, comparedOutput);
+	return comparedOutput;
 }
 
 /**
@@ -218,7 +224,86 @@ async function updateSameTurnQuery(
 	if (sameTurnResult.semanticQuery) {
 		throw semanticQueryNotEditableError(input.query_id);
 	}
-	return executeQuery(input, context);
+	const output = await executeQuery(input, context);
+	return withChangeFromPrevious(output, sameTurnResult, sameTurnResult.data.length);
+}
+
+/**
+ * Compares a re-run with the result it replaces, exactly: rows are matched as a multiset, so their
+ * order does not matter, and formatted numbers are parsed. Reordering, renaming or translating
+ * columns keeps the values unchanged. Large results are not compared.
+ */
+function withChangeFromPrevious(
+	output: executeSql.Output,
+	previous: Pick<QueryResult, 'columns' | 'data'>,
+	previousRowCount: number,
+): executeSql.Output {
+	if (Math.max(previous.data.length, output.data.length) > MAX_COMPARED_ROWS) {
+		return output;
+	}
+	if (previous.columns.length !== output.columns.length) {
+		return {
+			...output,
+			change_from_previous: { values_unchanged: false, details: describeColumnChanges(previous.columns, output) },
+		};
+	}
+	const previousRows = previous.data.map((row) => toRowText(row, previous.columns));
+	const currentRows = alignColumns(output, previous.columns).map((row) => toRowText(row, previous.columns));
+	const details = [
+		...(previousRowCount === output.row_count ? [] : [`rows: ${previousRowCount} → ${output.row_count}`]),
+		...listRows('before', subtractRows(previousRows, currentRows)),
+		...listRows('after', subtractRows(currentRows, previousRows)),
+	];
+	return { ...output, change_from_previous: { values_unchanged: details.length === 0, details } };
+}
+
+function describeColumnChanges(previousColumns: string[], output: executeSql.Output): string[] {
+	const removed = previousColumns.filter((column) => !output.columns.includes(column));
+	const added = output.columns.filter((column) => !previousColumns.includes(column));
+	return [
+		...(removed.length > 0 ? [`columns removed: ${removed.join(', ')}`] : []),
+		...(added.length > 0 ? [`columns added: ${added.join(', ')}`] : []),
+	];
+}
+
+/** Matches columns by name when the re-run kept their names, by position when it renamed them. */
+function alignColumns(output: executeSql.Output, previousColumns: string[]): Record<string, unknown>[] {
+	if (output.columns.every((column) => previousColumns.includes(column))) {
+		return output.data;
+	}
+	return output.data.map((row) =>
+		Object.fromEntries(output.columns.map((column, index) => [previousColumns[index], row[column]])),
+	);
+}
+
+function toRowText(row: Record<string, unknown>, columns: string[]): string {
+	return JSON.stringify(columns.map((column) => toComparableCell(row[column])));
+}
+
+function toComparableCell(value: unknown): unknown {
+	return typeof value === 'bigint' ? value.toString() : normalizeFormattedNumber(value);
+}
+
+/** The rows of `rows` left once each row of `others` has cancelled one identical row. */
+function subtractRows(rows: string[], others: string[]): string[] {
+	const unmatched = new Map<string, number>();
+	for (const row of others) {
+		unmatched.set(row, (unmatched.get(row) ?? 0) + 1);
+	}
+	return rows.filter((row) => {
+		const count = unmatched.get(row) ?? 0;
+		unmatched.set(row, count - 1);
+		return count <= 0;
+	});
+}
+
+function listRows(label: string, rows: string[]): string[] {
+	if (rows.length === 0) {
+		return [];
+	}
+	const examples = rows.slice(0, MAX_REPORTED_ROWS).join(', ');
+	const remaining = rows.length - MAX_REPORTED_ROWS;
+	return [`${label}: ${examples}${remaining > 0 ? ` and ${remaining} more` : ''}`];
 }
 
 function semanticQueryNotEditableError(queryId: string): Error {

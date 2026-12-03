@@ -169,4 +169,32 @@ name: Bob
 ...(1 more — call page_query_result with query_id "query_1" and offset 2 to see more)`,
 		);
 	});
+
+	it.each([
+		{
+			name: 'unchanged',
+			change: { values_unchanged: true, details: [] },
+			expected: 'Same values as the previous result of query_1.',
+		},
+		{
+			name: 'changed',
+			change: { values_unchanged: false, details: ['rows: 2 → 1', 'columns added: share'] },
+			expected:
+				'Values changed since the previous result of query_1: rows: 2 → 1; columns added: share. Tell the user, and update any text quoting the previous values.',
+		},
+	])('tells the model a re-run left the values $name', ({ change, expected }) => {
+		const result = renderToMarkdown(
+			<ExecuteSqlOutput
+				output={{
+					id: 'query_1',
+					columns: ['id'],
+					row_count: 1,
+					data: [{ id: 1 }],
+					change_from_previous: change,
+				}}
+			/>,
+		);
+
+		expect(result).toContain(`Query ID: query_1\n\n${expected}\n\nColumn (1):`);
+	});
 });
